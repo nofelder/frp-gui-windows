@@ -106,7 +106,7 @@ static void labels(void) {
         ShowWindow(item(ID_F + i), i < n ? SW_SHOW : SW_HIDE);
     }
     EnableWindow(item(ID_PTYPE), !role); EnableWindow(item(ID_PADD), !role);
-    for (int i = 0; i < 4; i++) EnableWindow(item(ID_L + 20 + i), !role), EnableWindow(item(ID_F + 20 + i), !role);
+    for (int i = 0; i < 5; i++) EnableWindow(item(ID_L + 20 + i), !role), EnableWindow(item(ID_F + 20 + i), !role);
 }
 
 static void translate(void) {
