@@ -148,6 +148,7 @@ static void preset(void) {
     case 0: set_range(fv_toml_min(), n - 1); break;                  /* Windows 10/11 */
     case 1: set_range(fv_find("0.22.0"), fv_win7_max()); break;      /* Windows 7/8 */
     case 2: set_range(0, fv_vista_max()); break;                     /* Vista */
+    case 4: break;                                                   /* custom range: keep */
     default: set_range(0, n - 1);                                    /* universal */
     }
 }
@@ -169,9 +170,9 @@ static void translate(void) {
     for (unsigned i = 0; i < sizeof s / sizeof *s; i++)
         SetWindowTextW(item(s[i].id), en ? s[i].en : s[i].ru);
     SendMessageW(item(ID_TARGET), CB_RESETCONTENT, 0, 0);
-    const wchar_t *tg[] = { L"Windows 10/11 (frp 0.52+, TOML)", L"Windows 7/8 (frp \x2264 0.51, INI)",
-        L"Windows Vista (old frp, INI)", T("Universal (INI)", "Универсал (INI)") };
-    for (int i = 0; i < 4; i++) SendMessageW(item(ID_TARGET), CB_ADDSTRING, 0, (LPARAM)tg[i]);
+    const wchar_t *tg[] = { L"Windows 10/11", L"Windows 7/8", L"Windows Vista",
+        T("Universal (all versions)", "Универсал (все версии)"), T("Custom range", "Свой диапазон") };
+    for (int i = 0; i < 5; i++) SendMessageW(item(ID_TARGET), CB_ADDSTRING, 0, (LPARAM)tg[i]);
     SendMessageW(item(ID_TARGET), CB_SETCURSEL, target, 0);
     labels();
 }
@@ -347,12 +348,13 @@ static void inspect_binary(const wchar_t *path) {
     if (exact >= 0) lo = hi = exact;
     role = d.role - 1; SendMessageW(item(ID_ROLE), CB_SETCURSEL, role, 0);
     set_range(lo, hi);
+    target = 4; SendMessageW(item(ID_TARGET), CB_SETCURSEL, 4, 0);
     if (pe) SetWindowTextW(item(role ? ID_FRPS : ID_FRPC), path);
     range_changed();
     const char *os = hi <= fv_vista_max() ? "Vista+" : hi <= fv_win7_max() ? "Windows 7+" : "Windows 10+";
-    if (exact >= 0) wsprintfW(m, T("%S frp %S, %S. Runs on %S. Fields adjusted to this version.", "%S frp %S, %S. Работает на %S. Поля подстроены под эту версию."),
+    if (exact >= 0) wsprintfW(m, T("%S %S, %S. Runs on %S. Fields adjusted to this version.", "%S %S, %S. Работает на %S. Поля подстроены под эту версию."),
                               role ? "frps" : "frpc", fv_name(exact), arch, os);
-    else wsprintfW(m, T("%S frp %S - %S (exact version unknown), %S. Fields adjusted to this range.", "%S frp %S - %S (точная версия не определена), %S. Поля подстроены под этот диапазон."),
+    else wsprintfW(m, T("%S %S - %S (exact version unknown), %S. Fields adjusted to this range.", "%S %S - %S (точная версия не определена), %S. Поля подстроены под этот диапазон."),
                    role ? "frps" : "frpc", fv_name(lo), fv_name(hi), arch);
     status(m);
 }
@@ -457,7 +459,7 @@ static void save_settings(void) {
     GetWindowTextW(item(ID_FRPC), p, MAX_PATH); WritePrivateProfileStringW(L"app", L"frpc", p, settings);
     GetWindowTextW(item(ID_FRPS), p, MAX_PATH); WritePrivateProfileStringW(L"app", L"frps", p, settings);
     wsprintfW(n, L"%d", en); WritePrivateProfileStringW(L"app", L"english", n, settings);
-    wsprintfW(n, L"%d", target); WritePrivateProfileStringW(L"app", L"target", n, settings);
+    wsprintfW(n, L"%d", target == 4 ? 0 : target); WritePrivateProfileStringW(L"app", L"target", n, settings);
 }
 
 static LRESULT CALLBACK child_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -483,6 +485,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if ((id == ID_VLO || id == ID_VHI) && ev == CBN_SELCHANGE) {
             vlo = (int)SendMessageW(item(ID_VLO), CB_GETCURSEL, 0, 0); vhi = (int)SendMessageW(item(ID_VHI), CB_GETCURSEL, 0, 0);
             if (vlo > vhi) { if (id == ID_VLO) vhi = vlo; else vlo = vhi; set_range(vlo, vhi); }
+            target = 4; SendMessageW(item(ID_TARGET), CB_SETCURSEL, 4, 0);
             range_changed();
         }
         else if (id == ID_LANG) { en = !en; translate(); }
@@ -525,8 +528,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show) {
     RECT r = { 0, 0, 890, 580 };
     DWORD st = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRect(&r, st, FALSE);
-    CreateWindowW(c.lpszClassName, L"FRP Config Editor 0.1.0", st, CW_USEDEFAULT, CW_USEDEFAULT,
-                  r.right - r.left, r.bottom - r.top, 0, 0, inst, 0);
+    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int ww = r.right - r.left, wh = r.bottom - r.top;
+    int px = wa.left + (wa.right - wa.left - ww) / 2, py = wa.top + (wa.bottom - wa.top - wh) / 2;
+    CreateWindowW(c.lpszClassName, L"FRP Config Editor 0.2.0", st, px < wa.left ? wa.left : px, py < wa.top ? wa.top : py,
+                  ww, wh, 0, 0, inst, 0);
     ShowWindow(wnd, show);
     if (argv && argc > 1) drop(argv[1]);    /* file (config or frp binary) dropped onto the exe */
     MSG msg;
