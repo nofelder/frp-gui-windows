@@ -25,14 +25,22 @@ jobs:
         run: |
           Add-Type -AssemblyName System.Windows.Forms,System.Drawing
           "bindPort = 7000`nauth.token = `"example`"`nwebServer.port = 7500`n" | Set-Content -Encoding Ascii frps.toml
-          foreach ($a in 'x86','x64') {
-            $p = Start-Process ".\frp-config-editor-$a.exe" -ArgumentList "$PWD\frps.toml" -PassThru
-            Start-Sleep 6
-            if ($p.HasExited) { throw "$a exited with code $($p.ExitCode)" }
+          foreach ($v in '0.55.1','0.21.0') {
+            Invoke-WebRequest "https://github.com/fatedier/frp/releases/download/v$v/frp_${v}_windows_amd64.zip" -OutFile "$v.zip"
+            Expand-Archive "$v.zip" -DestinationPath "frp$v"
+          }
+          $cases = @(
+            @('x86','config','frps.toml'), @('x64','frpc0551',"$PWD\frp0.55.1\frp_0.55.1_windows_amd64\frpc.exe"),
+            @('x64','frps0210',"$PWD\frp0.21.0\frp_0.21.0_windows_amd64\frps.exe"))
+          foreach ($c in $cases) {
+            $arg = if ($c[2] -like '*:*') { $c[2] } else { "$PWD\$($c[2])" }
+            $p = Start-Process ".\frp-config-editor-$($c[0]).exe" -ArgumentList "`"$arg`"" -PassThru
+            Start-Sleep 8
+            if ($p.HasExited) { throw "$($c[1]) exited with code $($p.ExitCode)" }
             $r = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
             $b = New-Object System.Drawing.Bitmap $r.Width,$r.Height
             [System.Drawing.Graphics]::FromImage($b).CopyFromScreen(0,0,0,0,$b.Size)
-            $b.Save("$PWD\shot-$a.png")
+            $b.Save("$PWD\shot-$($c[1]).png")
             Stop-Process $p
           }
       - uses: actions/upload-artifact@v4

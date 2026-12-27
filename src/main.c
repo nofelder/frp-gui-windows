@@ -7,19 +7,21 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 #include "core.h"
+#include "fv.h"
 
 #define NF 11
 enum { ID_ROLE = 100, ID_TARGET, ID_LANG, ID_NAME, ID_OPEN, ID_SAVE, ID_NEW,
        ID_FRPC, ID_FRPC_B, ID_FRPS, ID_FRPS_B, ID_APPLY, ID_READ, ID_CHECK,
-       ID_PTYPE, ID_PADD, ID_TEXT, ID_F = 200, ID_L = 300 };
+       ID_PTYPE, ID_PADD, ID_TEXT, ID_VLO, ID_VHI, ID_STATUS, ID_F = 200, ID_L = 300 };
 
 static HWND wnd;
 static HFONT font, mono;
-static int en, role, target, dirty, loading;   /* role: 0 frpc, 1 frps */
+static int en, role, target, dirty, loading, vlo, vhi;   /* role: 0 frpc, 1 frps */
 static wchar_t curfile[MAX_PATH], settings[MAX_PATH];
 static char orig[NF][512];
 
@@ -62,7 +64,7 @@ static int format(const char *t) {
     if (e && (!_wcsicmp(e, L".json") || !_wcsicmp(e, L".yaml") || !_wcsicmp(e, L".yml"))) return -1;
     while (*t == ' ' || *t == '\n') t++;
     if (*t == '{') return -1;
-    if (!*t) return target != 0;          /* empty: decided by target OS */
+    if (!*t) return vlo < fv_toml_min();      /* empty: decided by the frp range */
     return 0;
 }
 static int form_ok(const char *t) {
@@ -97,17 +99,59 @@ static void apply_fields(void) {
     free(t);
 }
 
+/* 1 if every frp version of the selected range knows the key; first/last tell what is wrong otherwise */
+static int key_ok(const Field *f, int ini, int *a, int *b) {
+    const char *k = ini ? f->ini : f->toml, *d = strrchr(k, '.');
+    if (d) k = d + 1;
+    *a = 0; *b = fv_count() - 1;
+    if (!ini && vlo < fv_toml_min()) { *a = fv_toml_min(); return 0; }
+    if (!fv_key_range(role + 1, k, a, b)) return 1;       /* not in the table: do not block */
+    return *a <= vlo && *b >= vhi;
+}
 static void labels(void) {
     const Field *f = fields(); int n = 0;
+    char *t = text(); int ini = format(t); free(t);
     while (f[n].toml) n++;
     for (int i = 0; i < NF; i++) {
-        if (i < n) { wchar_t *w = to16(en ? f[i].en : f[i].ru); SetWindowTextW(item(ID_L + i), w); free(w); }
+        int ok = 1, a = 0, b = 0;
+        if (i < n) {
+            wchar_t *w = to16(en ? f[i].en : f[i].ru), buf[200];
+            if (ini >= 0) ok = key_ok(&f[i], ini, &a, &b);
+            if (ok) lstrcpynW(buf, w, 200);
+            else if (a > vlo) wsprintfW(buf, T("%.60s (frp %S+)", "%.60s (frp %S+)"), w, fv_name(a));
+            else wsprintfW(buf, T("%.60s (up to %S)", "%.60s (до %S)"), w, fv_name(b));
+            SetWindowTextW(item(ID_L + i), buf); free(w);
+        }
         ShowWindow(item(ID_L + i), i < n ? SW_SHOW : SW_HIDE);
         ShowWindow(item(ID_F + i), i < n ? SW_SHOW : SW_HIDE);
+        EnableWindow(item(ID_F + i), ok);
     }
     EnableWindow(item(ID_PTYPE), !role); EnableWindow(item(ID_PADD), !role);
-    for (int i = 0; i < 5; i++) EnableWindow(item(ID_L + 20 + i), !role), EnableWindow(item(ID_F + 20 + i), !role);
+    for (int i = 0; i < 5; i++) EnableWindow(item(ID_L + 20 + i), !role);
+    for (int i = 0; i < 4; i++) EnableWindow(item(ID_F + 20 + i), !role);
 }
+
+static void status(const wchar_t *s) { SetWindowTextW(item(ID_STATUS), s); }
+static void range_info(void) {
+    wchar_t b[300];
+    if (vlo == vhi) wsprintfW(b, T("frp %S selected. Fields that this version does not know are disabled.", "Выбрана версия frp %S. Параметры, которых в ней нет, отключены."), fv_name(vlo));
+    else wsprintfW(b, T("frp %S - %S: only parameters known to ALL these versions are enabled.", "frp %S - %S: включены только параметры, известные ВСЕМ этим версиям."), fv_name(vlo), fv_name(vhi));
+    status(b);
+}
+static void set_range(int lo, int hi) {
+    vlo = lo; vhi = hi;
+    SendMessageW(item(ID_VLO), CB_SETCURSEL, lo, 0); SendMessageW(item(ID_VHI), CB_SETCURSEL, hi, 0);
+}
+static void preset(void) {
+    int n = fv_count();
+    switch (target) {
+    case 0: set_range(fv_toml_min(), n - 1); break;                  /* Windows 10/11 */
+    case 1: set_range(fv_find("0.22.0"), fv_win7_max()); break;      /* Windows 7/8 */
+    case 2: set_range(0, fv_vista_max()); break;                     /* Vista */
+    default: set_range(0, n - 1);                                    /* universal */
+    }
+}
+static void range_changed(void) { labels(); read_fields(); range_info(); }
 
 static void translate(void) {
     static const struct { int id; const wchar_t *en, *ru; } s[] = {
@@ -121,7 +165,7 @@ static void translate(void) {
         {ID_CHECK, L"Check with frp", L"Проверить через frp"},
         {ID_L+20, L"Name", L"Имя"}, {ID_L+21, L"Local IP", L"Локальный IP"},
         {ID_L+22, L"Local port", L"Лок. порт"}, {ID_L+23, L"Remote port / domain", L"Внешний порт / домен"},
-        {ID_L+24, L"Type", L"Тип"}, {ID_PADD, L"Add proxy", L"Добавить прокси"}, {ID_LANG, L"Русский", L"English"}};
+        {ID_L+24, L"Type", L"Тип"}, {ID_L+35, L"frp", L"frp"}, {ID_L+36, L"-", L"-"}, {ID_PADD, L"Add proxy", L"Добавить прокси"}, {ID_LANG, L"Русский", L"English"}};
     for (unsigned i = 0; i < sizeof s / sizeof *s; i++)
         SetWindowTextW(item(s[i].id), en ? s[i].en : s[i].ru);
     SendMessageW(item(ID_TARGET), CB_RESETCONTENT, 0, 0);
@@ -146,7 +190,7 @@ static HWND mk(const wchar_t *cls, DWORD style, int x, int y, int w, int h, int 
 
 static void create(void) {
     LABEL(10,10,80,ID_L+30); COMBO(95,10,100,ID_ROLE);
-    LABEL(210,10,80,ID_L+31); COMBO(295,10,260,ID_TARGET); BTN(790,9,90,ID_LANG);
+    LABEL(210,10,80,ID_L+31); COMBO(295,10,190,ID_TARGET); LABEL(495,10,35,ID_L+35); COMBO(530,10,95,ID_VLO); LABEL(632,10,12,ID_L+36); COMBO(648,10,95,ID_VHI); BTN(790,9,90,ID_LANG);
     LABEL(10,44,85,ID_L+32); EDIT(95,44,460,ID_NAME);
     BTN(565,43,90,ID_NEW); BTN(660,43,90,ID_OPEN); BTN(755,43,125,ID_SAVE);
     LABEL(10,76,120,ID_L+33); EDIT(135,76,700,ID_FRPC); BTN(845,75,35,ID_FRPC_B);
@@ -169,10 +213,16 @@ static void create(void) {
     SendMessageW(item(ID_ROLE), CB_SETCURSEL, role, 0);
     SetWindowTextW(item(ID_FRPC_B), L"..."); SetWindowTextW(item(ID_FRPS_B), L"...");
     set8(ID_F+21, "127.0.0.1");
+    mk(L"STATIC", SS_LEFTNOWORDWRAP, 10, 552, 870, 20, ID_STATUS);
+    for (int i = 0; i < fv_count(); i++) {
+        wchar_t v[24]; wsprintfW(v, L"%S", fv_name(i));
+        SendMessageW(item(ID_VLO), CB_ADDSTRING, 0, (LPARAM)v); SendMessageW(item(ID_VHI), CB_ADDSTRING, 0, (LPARAM)v);
+    }
+    preset();
     wchar_t p[MAX_PATH];
     GetPrivateProfileStringW(L"app", L"frpc", L"", p, MAX_PATH, settings); SetWindowTextW(item(ID_FRPC), p);
     GetPrivateProfileStringW(L"app", L"frps", L"", p, MAX_PATH, settings); SetWindowTextW(item(ID_FRPS), p);
-    translate();
+    translate(); range_info();
 }
 
 static int pick(wchar_t *path, const wchar_t *filter, int save) {
@@ -201,6 +251,121 @@ static int write_file(const wchar_t *path, const char *s) {
     CloseHandle(h); return ok;
 }
 
+
+static int may_discard(void);
+static void open_file(const wchar_t *path);
+
+static unsigned char *read_big(const wchar_t *path, size_t *n) {
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0, 0);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    DWORD sz = GetFileSize(h, 0), got = 0;
+    unsigned char *b = sz && sz < (160u << 20) ? malloc(sz + 1) : 0;
+    if (b && !ReadFile(h, b, sz, &got, 0)) { free(b); b = 0; }
+    CloseHandle(h);
+    if (b) { b[got] = 0; *n = got; }
+    return b;
+}
+
+/* run a program, wait up to 10 s, return its output (malloc) and exit code */
+static char *run_capture(const wchar_t *exe, const wchar_t *args, DWORD *code) {
+    wchar_t dir[MAX_PATH], out[MAX_PATH], cmd[3*MAX_PATH];
+    static int seq;
+    GetTempPathW(MAX_PATH - 40, dir);
+    wsprintfW(out, L"%sfrpedit%u_%d.log", dir, GetCurrentProcessId(), ++seq);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, 0, TRUE };
+    HANDLE h = CreateFileW(out, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, 0);
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = h;
+    wsprintfW(cmd, L"\"%s\" %s", exe, args);
+    *code = 1;
+    if (CreateProcessW(exe, cmd, 0, 0, TRUE, CREATE_NO_WINDOW, 0, 0, &si, &pi)) {
+        if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+        else GetExitCodeProcess(pi.hProcess, code);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    }
+    CloseHandle(h);
+    char *s = read_file(out); DeleteFileW(out);
+    return s;
+}
+
+/* before saving/checking: complain about parameters the selected frp versions do not know */
+static int lint_ok(void) {
+    char *t = text(); int ini = format(t), bad; char rep[3000] = "";
+    if (ini < 0) { free(t); return 1; }
+    bad = fv_lint(t, ini, role + 1, vlo, vhi, rep, sizeof rep, !en);
+    free(t);
+    if (!rep[0]) return 1;
+    wchar_t *w = to16(rep), *m = malloc((wcslen(w) + 300) * sizeof *m), hd[160];
+    wsprintfW(hd, T("frp %S - %S:\n\n", "frp %S - %S:\n\n"), fv_name(vlo), fv_name(vhi));
+    lstrcpyW(m, hd); lstrcatW(m, w);
+    if (bad) lstrcatW(m, T("\nThese parameters will not work on some selected frp versions. Continue anyway?",
+                            "\nЭти параметры не заработают на части выбранных версий frp. Продолжить всё равно?"));
+    int r = bad ? MessageBoxW(wnd, m, T("Version check", "Проверка версий"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) : IDYES;
+    if (!bad) MessageBoxW(wnd, m, T("Version check", "Проверка версий"), MB_OK | MB_ICONINFORMATION);
+    free(w); free(m);
+    return r == IDYES;
+}
+
+static const char *arch_name(const unsigned char *b, size_t n, int *pe) {
+    *pe = 0;
+    if (n > 0x40 && b[0] == 'M' && b[1] == 'Z') {
+        unsigned o = b[0x3c] | b[0x3d] << 8 | b[0x3e] << 16;
+        if (o + 6 < n && !memcmp(b + o, "PE\0\0", 4)) {
+            unsigned m = b[o + 4] | b[o + 5] << 8; *pe = 1;
+            return m == 0x14c ? "Windows x86" : m == 0x8664 ? "Windows x64" : m == 0xaa64 ? "Windows arm64" : m == 0x1c4 ? "Windows arm" : "Windows";
+        }
+    }
+    if (n > 20 && !memcmp(b, "\x7f""ELF", 4)) {
+        int le = b[5] == 1; unsigned m = le ? b[18] | b[19] << 8 : b[19] | b[18] << 8;
+        switch (m) {
+        case 3: return "Linux x86"; case 62: return "Linux x64"; case 40: return "Linux arm"; case 183: return "Linux arm64";
+        case 8: return le ? "Linux mipsle (OpenWrt/ramips)" : "Linux mips (big-endian)";
+        case 10: return "Linux mipsle"; case 243: return "Linux riscv64"; case 8 | 0x100: return "Linux mips";
+        default: return "Linux";
+        }
+    }
+    return NULL;
+}
+
+static void inspect_binary(const wchar_t *path) {
+    size_t n; int pe; wchar_t m[400];
+    unsigned char *b = read_big(path, &n);
+    const char *arch = b ? arch_name(b, n, &pe) : NULL;
+    if (!arch) { free(b); status(T("This file is not a program.", "Это не программа.")); return; }
+    FvDetect d; fv_detect(b, n, &d);
+    if (!d.role) {
+        wsprintfW(m, T("%S: not a frp binary.", "%S: это не бинарник frp."), arch); status(m); free(b); return;
+    }
+    free(b);
+    int exact = d.exact;
+    if (pe) {                         /* a confirmed frp exe can say its version itself */
+        DWORD code; char *o = run_capture(path, L"-v", &code);
+        if (o && code == 0) { char v[32]; if (sscanf(o, "%31[0-9.]", v) == 1 && fv_find(v) >= 0) exact = fv_find(v); }
+        free(o);
+    }
+    int lo = d.lo, hi = d.hi;
+    if (exact >= 0) lo = hi = exact;
+    role = d.role - 1; SendMessageW(item(ID_ROLE), CB_SETCURSEL, role, 0);
+    set_range(lo, hi);
+    if (pe) SetWindowTextW(item(role ? ID_FRPS : ID_FRPC), path);
+    range_changed();
+    const char *os = hi <= fv_vista_max() ? "Vista+" : hi <= fv_win7_max() ? "Windows 7+" : "Windows 10+";
+    if (exact >= 0) wsprintfW(m, T("%S frp %S, %S. Runs on %S. Fields adjusted to this version.", "%S frp %S, %S. Работает на %S. Поля подстроены под эту версию."),
+                              role ? "frps" : "frpc", fv_name(exact), arch, os);
+    else wsprintfW(m, T("%S frp %S - %S (exact version unknown), %S. Fields adjusted to this range.", "%S frp %S - %S (точная версия не определена), %S. Поля подстроены под этот диапазон."),
+                   role ? "frps" : "frpc", fv_name(lo), fv_name(hi), arch);
+    status(m);
+}
+
+static void drop(const wchar_t *path) {
+    unsigned char h[4] = {0}; DWORD got = 0;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0, 0);
+    if (f == INVALID_HANDLE_VALUE) return;
+    ReadFile(f, h, 4, &got, 0); CloseHandle(f);
+    if (got >= 2 && ((h[0] == 'M' && h[1] == 'Z') || !memcmp(h, "\x7f""ELF", 4))) { SetCursor(LoadCursorW(0, (LPCWSTR)IDC_WAIT)); inspect_binary(path); }
+    else if (may_discard()) open_file(path);
+}
+
 static void open_file(const wchar_t *path) {
     char *s = read_file(path);
     /* refuse non UTF-8 files: saving them would corrupt the text */
@@ -215,15 +380,21 @@ static void open_file(const wchar_t *path) {
     if (strstr(s, "bindPort") || strstr(s, "bind_port")) role = 1;
     else if (strstr(s, "serverAddr") || strstr(s, "server_addr")) role = 0;
     SendMessageW(item(ID_ROLE), CB_SETCURSEL, role, 0);
+    int f = format(s);
+    if (f == 0 && vlo < fv_toml_min()) {          /* TOML is read only by frp 0.52.0 and newer */
+        set_range(fv_toml_min(), vhi < fv_toml_min() ? fv_count() - 1 : vhi);
+        MessageBoxW(wnd, T("This is a TOML config: the frp range was moved to 0.52.0 and newer.\nOlder frp (Vista, Windows 7 before 0.52) needs INI.",
+            "Это TOML-конфиг: диапазон frp сдвинут на 0.52.0 и новее.\nСтарый frp (Vista, часть Windows 7) читает только INI."), L"FRP", MB_ICONINFORMATION);
+    }
     labels(); read_fields();
-    if (target && format(s) != 1)
-        MessageBoxW(wnd, T("This file is not INI: old frp for the selected OS will not read it.",
-            "Это не INI: старый frp для выбранной ОС такой файл не прочитает."), L"FRP", MB_ICONWARNING);
+    { wchar_t m[200]; wsprintfW(m, T("Config detected: %S, %S.", "Определён конфиг: %S, %S."), role ? "frps (server)" : "frpc (client)",
+        f == 1 ? "INI" : f == 0 ? "TOML" : "JSON/YAML (text only)"); status(m); }
     free(s);
 }
 
 static void save_as(void) {
     apply_fields();
+    if (!lint_ok()) return;
     char *t = text(); wchar_t path[MAX_PATH] = L""; int ini = format(t);
     GetWindowTextW(item(ID_NAME), path, MAX_PATH - 8);
     if (!*path) lstrcpyW(path, role ? L"frps" : L"frpc");
@@ -244,35 +415,26 @@ static int may_discard(void) {
 /* run "<frp> verify -c <temp copy>" and show what it says */
 static void check(void) {
     apply_fields();
-    wchar_t exe[MAX_PATH], dir[MAX_PATH], cfg[MAX_PATH], out[MAX_PATH], cmd[3*MAX_PATH];
+    if (!lint_ok()) return;
+    wchar_t exe[MAX_PATH], dir[MAX_PATH], cfg[MAX_PATH], args[MAX_PATH + 16];
     GetWindowTextW(item(role ? ID_FRPS : ID_FRPC), exe, MAX_PATH - 16);
     DWORD a = GetFileAttributesW(exe);
     if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY))
         lstrcatW(exe, role ? L"\\frps.exe" : L"\\frpc.exe");
     if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) {
-        MessageBoxW(wnd, T("Set the path to frpc/frps above first.", "Сначала укажи путь к frpc/frps выше."), L"FRP", MB_ICONINFORMATION);
+        MessageBoxW(wnd, T("Set the path to frpc/frps above first (or drop the exe onto the window).",
+            "Сначала укажи путь к frpc/frps выше (или перетащи exe на окно)."), L"FRP", MB_ICONINFORMATION);
         return;
     }
     char *t = text();
     GetTempPathW(MAX_PATH - 40, dir);
     wsprintfW(cfg, L"%sfrpedit%u%s", dir, GetCurrentProcessId(), format(t) == 1 ? L".ini" : L".toml");
-    wsprintfW(out, L"%sfrpedit%u.log", dir, GetCurrentProcessId());
     write_file(cfg, t); free(t);
-    SECURITY_ATTRIBUTES sa = { sizeof sa, 0, TRUE };
-    HANDLE h = CreateFileW(out, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, 0);
-    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
-    si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = h;
-    wsprintfW(cmd, L"\"%s\" verify -c \"%s\"", exe, cfg);
-    DWORD code = 1;
-    if (CreateProcessW(exe, cmd, 0, 0, TRUE, CREATE_NO_WINDOW, 0, 0, &si, &pi)) {
-        if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
-        else GetExitCodeProcess(pi.hProcess, &code);
-        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    }
-    CloseHandle(h);
-    char *s = read_file(out); wchar_t *w = to16(s && *s ? s : "(no output)");
+    wsprintfW(args, L"verify -c \"%s\"", cfg);
+    DWORD code; char *s = run_capture(exe, args, &code);
+    wchar_t *w = to16(s && *s ? s : "(no output)");
     MessageBoxW(wnd, w, code ? T("frp: errors", "frp: ошибки") : L"frp: OK", code ? MB_ICONERROR : MB_ICONINFORMATION);
-    free(s); free(w); DeleteFileW(cfg); DeleteFileW(out);   /* the copy holds the token */
+    free(s); free(w); DeleteFileW(cfg);   /* the copy holds the token */
 }
 
 static void add_proxy(void) {
@@ -298,15 +460,31 @@ static void save_settings(void) {
     wsprintfW(n, L"%d", target); WritePrivateProfileStringW(L"app", L"target", n, settings);
 }
 
+static LRESULT CALLBACK child_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    WNDPROC o = (WNDPROC)GetPropW(h, L"orig");
+    if (m == WM_DROPFILES) return SendMessageW(GetParent(h), m, w, l);
+    return CallWindowProcW(o, h, m, w, l);
+}
+static BOOL CALLBACK accept_drops(HWND h, LPARAM l) {
+    (void)l; DragAcceptFiles(h, TRUE);
+    SetPropW(h, L"orig", (HANDLE)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)child_proc));
+    return TRUE;
+}
+
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     wnd = h;
     switch (m) {
-    case WM_CREATE: create(); return 0;
+    case WM_CREATE: create(); DragAcceptFiles(h, TRUE); EnumChildWindows(h, accept_drops, 0); return 0;
     case WM_COMMAND: {
         int id = LOWORD(w), ev = HIWORD(w);
         if (id == ID_TEXT && ev == EN_CHANGE && !loading) dirty = 1;
         else if (id == ID_ROLE && ev == CBN_SELCHANGE) { role = (int)SendMessageW(item(id), CB_GETCURSEL, 0, 0); labels(); read_fields(); }
-        else if (id == ID_TARGET && ev == CBN_SELCHANGE) target = (int)SendMessageW(item(id), CB_GETCURSEL, 0, 0);
+        else if (id == ID_TARGET && ev == CBN_SELCHANGE) { target = (int)SendMessageW(item(id), CB_GETCURSEL, 0, 0); preset(); range_changed(); }
+        else if ((id == ID_VLO || id == ID_VHI) && ev == CBN_SELCHANGE) {
+            vlo = (int)SendMessageW(item(ID_VLO), CB_GETCURSEL, 0, 0); vhi = (int)SendMessageW(item(ID_VHI), CB_GETCURSEL, 0, 0);
+            if (vlo > vhi) { if (id == ID_VLO) vhi = vlo; else vlo = vhi; set_range(vlo, vhi); }
+            range_changed();
+        }
         else if (id == ID_LANG) { en = !en; translate(); }
         else if (id == ID_APPLY) { char *t = text(); if (form_ok(t)) apply_fields(); free(t); }
         else if (id == ID_READ) read_fields();
@@ -320,6 +498,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (pick(p, L"*.exe\0*.exe\0", 0)) SetWindowTextW(item(id - 1), p);
         }
         return 0; }
+    case WM_DROPFILES: { wchar_t f[MAX_PATH]; DragQueryFileW((HDROP)w, 0, f, MAX_PATH); DragFinish((HDROP)w); drop(f); return 0; }
     case WM_CLOSE: if (may_discard()) { save_settings(); DestroyWindow(h); } return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
@@ -343,13 +522,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show) {
     c.hCursor = LoadCursorW(0, (LPCWSTR)IDC_ARROW); c.hIcon = LoadIconW(0, (LPCWSTR)IDI_APPLICATION);
     c.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     RegisterClassW(&c);
-    RECT r = { 0, 0, 890, 550 };
+    RECT r = { 0, 0, 890, 580 };
     DWORD st = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRect(&r, st, FALSE);
     CreateWindowW(c.lpszClassName, L"FRP Config Editor 0.1.0", st, CW_USEDEFAULT, CW_USEDEFAULT,
                   r.right - r.left, r.bottom - r.top, 0, 0, inst, 0);
     ShowWindow(wnd, show);
-    if (argv && argc > 1) open_file(argv[1]);    /* file dropped onto the exe */
+    if (argv && argc > 1) drop(argv[1]);    /* file (config or frp binary) dropped onto the exe */
     MSG msg;
     while (GetMessageW(&msg, 0, 0, 0) > 0)
         if (!IsDialogMessageW(wnd, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
